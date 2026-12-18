@@ -124,6 +124,13 @@ def get_definition_circular(cfg: GeneralCfg):
         fd.ParameterDefinition(name="MaxMechanicalRecyclingCycles", dim_letters=("r", "t", "s", "p")), # Maximum number of mechanical recycling cycles for plastic products
     ])
 
+    # Production-driven model: import and export of new plastics can also be given as rates of the domestic input to manufacturing
+    if cfg.customization.model_driven == "production":
+        parameters.extend([
+            fd.ParameterDefinition(name="ImportRateNew", dim_letters=("o", "r", "t", "s", "p")), # Import rate of new plastic products
+            fd.ParameterDefinition(name="ExportRateNew", dim_letters=("r", "o", "t", "s", "p")), # Export rate of new plastic products
+        ])
+
 
     return fd.MFADefinition(
         dimensions=dimensions,

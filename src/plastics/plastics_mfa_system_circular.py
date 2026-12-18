@@ -12,7 +12,7 @@ class CircularPlasticsMFASystem(fd.MFASystem):
         if not self.cfg.customization.prodcom:
             self.interpolate_parameters()
         if self.cfg.customization.model_driven == 'production':
-            self.compute_inflows_production_driven()
+            self.compute_circular_mfa(production_driven=True)
         elif self.cfg.customization.model_driven == 'final_demand':
             self.compute_circular_mfa()
         elif self.cfg.customization.model_driven == 'final_demand_with_start_value_and_growth_rate':
@@ -197,9 +197,247 @@ class CircularPlasticsMFASystem(fd.MFASystem):
         return parameter
 
 
-    def compute_circular_mfa(self, with_start_value_and_growth_rate: bool = False):
+    def _shift_cycles(self, t, t_prev):
+        """
+        Flows leaving reuse and mechanical recycling in the previous time step (t_prev) re-enter the system
+        in time step t, with their cycle counter incremented by one.
+        """
+        flw = self.flows
+        Nx = len(self.dims["x"].items)
+        Nz = len(self.dims["z"].items)
+
+        # Reused plastics, z>0
+        # Increment cycle counter for reused plastics
+        # Note: for x>MaxReuseCycles, the ReuseRate is set to 0, so "Waste collection => Reuse" is 0.
+        #for z in range(len(self.dims["z"].items) - 1):
+        for z in np.arange(0,Nz-1):
+            flw["Reuse => End use stock"][{'t': t, 'z': z+1}] = flw["Waste collection => Reuse"][{'t': t_prev, 'z': z}]
+        flw["Reuse => End use stock"][{'t': t, 'z': 0}] = 0
+
+
+        # Mechanically recycled plastics x>0
+        # Increment cycle counter for mechanically recycled plastics
+        # Note: for x>MaxMechanicalRecyclingCycles, the RecyclingConversionRate is set to 0, so "Recycling => Polymer market" is 0.
+        #for x in range(len(self.dims["x"].items) - 1):
+        for x in np.arange(0,Nx-1):
+            flw["Recyclate market => Polymer market"][{'t': t, 'x': x+1}] = flw["Recycling => Recyclate market"][{'t': t_prev, 'x': x}]
+        flw["Recyclate market => Polymer market"][{'t': t, 'x': 0}] = 0
+
+
+    def _compute_demand_side_final_demand_driven(self, t, t_prev, aux, with_start_value_and_growth_rate: bool = False):
+        """
+        Final-demand-driven: compute the flows from final demand (new plastics entering the stock)
+        upstream to the polymer market, for time step t.
+        """
+        prm = self.parameters
+        flw = self.flows
+        Nx = len(self.dims["x"].items)
+
+        ### FINAL DEMAND
+
+        if t == min(self.dims["t"].items): # i.e. first year of the model
+            # Initial FinalDemand is assumed to be in first reuse cycle (i.e. not yet reused)
+            # F_3_4_NewPlastics
+            if with_start_value_and_growth_rate:
+                # Total final demand
+                if "FinalDemand" not in prm:
+                    self.parameters["FinalDemand"] = self.get_new_array(dim_letters=("r","t","s","p","e"))
+                    prm["FinalDemand"][{'t': t}] = prm["start_value"][{'t': t}]
+            else:
+                #logging.info("Using FinalDemand provided as exogenous parameter.")
+                pass
+
+            # In the first year, final demand is met entirely with new/recycled plastics, and there are no reused plastics from previous cycles yet.
+            flw["Plastics market => End use stock"][{'t': t, 'x': 0, 'z': 0}] = prm["FinalDemand"][{'t': t}]
+            flw["Reuse => End use stock"][{'t': t}] = 0
+
+        else: # t > min_t
+            # For subsequent years, the inflow to the stock is made of new plastics and reused plastics from previous cycles
+            if with_start_value_and_growth_rate:
+                # Total final demand 
+                prm["FinalDemand"][{'t': t}] = prm["FinalDemand"][{'t': t_prev}] * (1 + prm["growth_rate"][{'t': t}])
+            else:
+                #logging.info("Using FinalDemand provided as exogenous parameter.")
+                pass
+
+            # Final demand
+            # Assumption: final demand and imports have the same rate of recycled content and the same cycle distribution as "Recycling => Polymer market".
+            # Assumption: reused materials replace first use material in the same recycled cycle (i.e. same x).
+            for r in self.dims["r"].items:
+                for s in self.dims["s"].items:
+                    for p in self.dims["p"].items:
+                        for e in self.dims["e"].items:
+
+                            flw["Plastics market => End use stock"][{'r': r, 't': t, 's': s, 'p': p, 'e': e, 'x': 0, 'z': 0}] = (
+                                prm["FinalDemand"][{'r': r, 't': t, 's': s, 'p': p}] * (1 - prm["RecyclateShare"][{'r': r, 't': t, 's': s, 'p': p}]) 
+                                - flw["Reuse => End use stock"][{'r': r, 't': t, 's': s, 'p': p, 'e': e, 'x': 0}].sum_over(('z'))
+                            )
+                            # if flw["Plastics market => End use stock"][{'r': r, 't': t, 's': s, 'p': p, 'e': e, 'x': 0, 'z': 0}].values < 0:
+                            #     flw["Plastics market => End use stock"][{'r': r, 't': t, 's': s, 'p': p, 'e': e, 'x': 0, 'z': 0}] = 0
+
+                            for x in np.arange(1,Nx):
+                                if flw["Recyclate market => Polymer market"][{'r': r, 't': t, 's': s, 'p': p, 'e': e}].sum_over('x').values != 0:
+                                    ShareCycle = flw["Recyclate market => Polymer market"][{'r': r, 't': t, 's': s, 'p': p, 'e': e, 'x': x}] / flw["Recyclate market => Polymer market"][{'r': r, 't': t, 's': s, 'p': p, 'e': e}].sum_over('x')
+                                    flw["Plastics market => End use stock"][{'r': r, 't': t, 's': s, 'p': p, 'e': e, 'x': x, 'z': 0}] = (
+                                        prm["FinalDemand"][{'r': r, 't': t, 's': s, 'p': p}] 
+                                        * prm["RecyclateShare"][{'r': r, 't': t, 's': s, 'p': p}] 
+                                        * ShareCycle 
+                                        - flw["Reuse => End use stock"][{'r': r, 't': t, 's': s, 'p': p, 'e': e, 'x': x}].sum_over(('z'))
+                                    )
+                                else:
+                                    flw["Plastics market => End use stock"][{'r': r, 't': t, 's': s, 'p': p, 'e': e, 'x': x, 'z': 0}] = 0
+
+
+        ### UPSTREAM FLOWS TO PRODUCTION (CONVERTER DEMAND) 
+        # Compute flows from final consumption entering the stock upstream up to production (converter demand).
+
+        # F_2_3_NewPlastics
+        # Note: "Plastics market => End use stock" is indexed with "z" but only has z=0 for new plastics, so we eliminate this dimension here
+        flw["Plastics manufacturing => Plastics market"].values = np.einsum('rtspexz,rRtsp->Rtspex',
+                                                                        flw["Plastics market => End use stock"].values,
+                                                                        prm["MarketShare"].values)
+
+        ### PLASTICS MANUFACTURING
+        #logging.info("mfa_system - PLASTICS MANUFACTURING")
+
+        # Absolute import and export of new plastics provided exogenously, as in the non-circular final-demand-driven model.
+        # Note: not implementing rate of import and export as in production_driven.
+        # Summing over the trade partner (other_region) gives TOTAL imports to and exports from each region.
+        flw["sysenv => Plastics manufacturing"][{'t': t}] = prm["ImportNew"][{'t': t}] # F_0_2_ImportNew
+        flw["Plastics manufacturing => sysenv"][{'t': t}] = prm["ExportNew"][{'t': t}] # F_2_0_ExportNew
+        aux["NetImport"][{'t': t}] = flw["sysenv => Plastics manufacturing"][{'t': t}] - flw["Plastics manufacturing => sysenv"][{'t': t}]
+
+        # Domestic input to manufacturing = new plastics put on the market - net imports.
+        # Assumption: net imports have the same cycle distribution (x) as the new plastics put on the market.
+        # If no new plastics are put on the market, the net imports are attributed to cycle x=0.
+        new_plastics = flw["Plastics manufacturing => Plastics market"][{'t': t}]
+        new_plastics_total = new_plastics.sum_over('x')
+        net_import = aux["NetImport"][{'t': t}]
+        aux["DomesticInputManufacturing"][{'t': t}] = new_plastics - new_plastics * self._safe_share(net_import, new_plastics_total)
+        unallocated_net_import = np.where(new_plastics_total.values == 0, net_import.values, 0)
+        aux["DomesticInputManufacturing"][{'t': t, 'x': 0}] = aux["DomesticInputManufacturing"][{'t': t, 'x': 0}].values - unallocated_net_import
+
+        ### POLYMER MARKET
+        #logging.info("mfa_system - POLYMER MARKET")
+
+        if t == min(self.dims["t"].items): # i.e. first year of the model
+
+            flw["Polymer market => PRIMARY Plastics manufacturing"][{'t': t, 'x': 0}] = aux["DomesticInputManufacturing"][{'t': t}].sum_over('x') # F_1_2_Primary
+            flw["Polymer market => SECONDARY Plastics manufacturing"][{'t': t}] = 0 # F_1_2_Recyclate
+
+        else: # t > min_t
+
+            # Primary vs. recycled content in the domestic input to manufacturing
+            aux["PrimaryContent"][{'t': t}] = aux["DomesticInputManufacturing"][{'t': t, 'x': 0}]
+            aux["RecycledContent"][{'t': t}] = aux["DomesticInputManufacturing"][{'t': t}].sum_over('x') - aux["PrimaryContent"][{'t': t}]
+
+            # Primary polymers cover the converter demand not required to be met with recycled content
+            flw["Polymer market => PRIMARY Plastics manufacturing"][{'t': t, 'x': 0}] = aux["PrimaryContent"][{'t': t}]
+
+            for r in self.dims["r"].items:
+                for s in self.dims["s"].items:
+                    for p in self.dims["p"].items:
+                        for e in self.dims["e"].items:
+
+                            # RatioRecycledToRecyclate > 1
+                            # means recycled content quotas exceed secondary production capacity 
+                            # thus all mechanically recycled plastics are used domestically and the remaining demand for recycled content is imported ("Polymer market => RECYCLATE sysenv" < 0)
+
+                            # RatioRecycledToRecyclate < 1
+                            # means recycled content quotas can be met with domestic mechanically recycled plastics, 
+                            # and the excess mechanically recycled plastics are exported ("Polymer market => RECYCLATE sysenv" > 0)
+
+                            if flw["Recyclate market => Polymer market"][{'r': r, 't': t, 's': s, 'p': p, 'e': e}].sum_over('x').values != 0:
+                                RatioRecycledToRecyclate = aux["RecycledContent"][{'r': r, 't': t, 's': s, 'p': p, 'e': e}] / flw["Recyclate market => Polymer market"][{'r': r, 't': t, 's': s, 'p': p, 'e': e}].sum_over('x')
+                            else:
+                                RatioRecycledToRecyclate = 0
+                            flw["Polymer market => SECONDARY Plastics manufacturing"][{'r': r, 't': t, 's': s, 'p': p, 'e': e}] = flw["Recyclate market => Polymer market"][{'r': r, 't': t, 's': s, 'p': p, 'e': e}] * RatioRecycledToRecyclate
+                            flw["Polymer market => RECYCLATE sysenv"][{'r': r, 't': t, 's': s, 'p': p, 'e': e}] = flw["Recyclate market => Polymer market"][{'r': r, 't': t, 's': s, 'p': p, 'e': e}] * (1 - RatioRecycledToRecyclate)
+
+        # Primary polymers enter the polymer market from outside the system,
+        # while recyclates come from the recyclate market (F_0_1_Domestic).
+        flw["sysenv => Polymer market"][{'t': t}] = flw["Polymer market => PRIMARY Plastics manufacturing"][{'t': t}]
+
+
+    def _compute_demand_side_production_driven(self, t, aux):
+        """
+        Production-driven: compute the flows from the domestic demand for polymers (converter demand)
+        downstream to the new plastics entering the stock, for time step t.
+        """
+        prm = self.parameters
+        flw = self.flows
+        Nx = len(self.dims["x"].items)
+
+        ### POLYMER MARKET
+
+        # DomesticDemand is the converter demand for polymers (primary polymers + recyclates), as in the non-circular production-driven model.
+        # RecyclateShare sets the share of recyclates (recycled content) in this demand.
+        aux["RecycledContent"][{'t': t}] = prm["DomesticDemand"][{'t': t}] * prm["RecyclateShare"][{'t': t}]
+        aux["PrimaryContent"][{'t': t}] = prm["DomesticDemand"][{'t': t}] - aux["RecycledContent"][{'t': t}]
+
+        # Primary polymers (x=0) enter the polymer market from outside the system (F_0_1_Domestic, F_1_2_Primary)
+        flw["Polymer market => PRIMARY Plastics manufacturing"][{'t': t, 'x': 0}] = aux["PrimaryContent"][{'t': t}]
+        flw["sysenv => Polymer market"][{'t': t}] = aux["PrimaryContent"][{'t': t}]
+
+        # Recycled content is drawn from the domestic recyclates, keeping their cycle distribution (x), as in the final-demand-driven model:
+        # surplus recyclates leave the system ("Polymer market => RECYCLATE sysenv" > 0),
+        # missing recyclates are imported ("Polymer market => RECYCLATE sysenv" < 0).
+        recyclates = flw["Recyclate market => Polymer market"][{'t': t}]
+        recyclates_total = recyclates.sum_over('x')
+        ratio_recycled_to_recyclate = self._safe_share(aux["RecycledContent"][{'t': t}], recyclates_total)
+        secondary = recyclates * ratio_recycled_to_recyclate
+        flw["Polymer market => SECONDARY Plastics manufacturing"][{'t': t}] = secondary # F_1_2_Recyclate
+        flw["Polymer market => RECYCLATE sysenv"][{'t': t}] = recyclates - secondary
+        # Without domestic recyclates, the recycled content is entirely imported, as recyclates of the first mechanical recycling cycle (x=1).
+        unmet_recycled_content = np.where(recyclates_total.values == 0, aux["RecycledContent"][{'t': t}].values, 0)
+        x_imported = min(1, Nx - 1)
+        flw["Polymer market => SECONDARY Plastics manufacturing"][{'t': t, 'x': x_imported}] = (
+            flw["Polymer market => SECONDARY Plastics manufacturing"][{'t': t, 'x': x_imported}].values + unmet_recycled_content
+        )
+        flw["Polymer market => RECYCLATE sysenv"][{'t': t, 'x': x_imported}] = (
+            flw["Polymer market => RECYCLATE sysenv"][{'t': t, 'x': x_imported}].values - unmet_recycled_content
+        )
+
+        ### PLASTICS MANUFACTURING
+
+        # Domestic input to manufacturing (primary + secondary)
+        aux["DomesticInputManufacturing"][{'t': t}] = (flw["Polymer market => PRIMARY Plastics manufacturing"][{'t': t}]
+                                                       + flw["Polymer market => SECONDARY Plastics manufacturing"][{'t': t}])
+        domestic_input_total = aux["DomesticInputManufacturing"][{'t': t}].sum_over('x')
+
+        # Imports and exports: absolute values and rates applying to the total domestic input, as in the non-circular production-driven model.
+        # Summing over the trade partner (other_region) gives TOTAL imports to and exports from each region.
+        flw["sysenv => Plastics manufacturing"][{'t': t}] = prm["ImportNew"][{'t': t}] + domestic_input_total * prm["ImportRateNew"][{'t': t}] # F_0_2_ImportNew
+        flw["Plastics manufacturing => sysenv"][{'t': t}] = prm["ExportNew"][{'t': t}] + domestic_input_total * prm["ExportRateNew"][{'t': t}] # F_2_0_ExportNew
+        aux["NetImport"][{'t': t}] = flw["sysenv => Plastics manufacturing"][{'t': t}] - flw["Plastics manufacturing => sysenv"][{'t': t}]
+
+        # Mass balance: new plastics = domestic input + net imports.
+        # Assumption: net imports have the same cycle distribution (x) as the domestic input to manufacturing.
+        # If there is no domestic input, the net imports are attributed to cycle x=0.
+        domestic_input = aux["DomesticInputManufacturing"][{'t': t}]
+        net_import = aux["NetImport"][{'t': t}]
+        flw["Plastics manufacturing => Plastics market"][{'t': t}] = domestic_input + domestic_input * self._safe_share(net_import, domestic_input_total) # F_2_3_NewPlastics
+        unallocated_net_import = np.where(domestic_input_total.values == 0, net_import.values, 0)
+        flw["Plastics manufacturing => Plastics market"][{'t': t, 'x': 0}] = (
+            flw["Plastics manufacturing => Plastics market"][{'t': t, 'x': 0}].values + unallocated_net_import
+        )
+
+        ### PLASTICS MARKET
+
+        # New plastics put on the market are distributed to regions according to their market shares,
+        # and enter the stock in their first use (z=0) (F_3_4_NewPlastics).
+        flw["Plastics market => End use stock"][{'t': t, 'z': 0}] = np.einsum('rspex,rRsp->Rspex',
+                                                                          flw["Plastics manufacturing => Plastics market"][{'t': t}].values,
+                                                                          prm["MarketShare"][{'t': t}].values)
+
+
+    def compute_circular_mfa(self, with_start_value_and_growth_rate: bool = False, production_driven: bool = False):
         """
         Compute the circular MFA of plastics, i.e. explicitely accounting for recycling loops and reuse cycles.
+
+        If production_driven, the exogenous driver is the domestic demand for polymers (DomesticDemand), and
+        reused plastics come on top of the new plastics entering the stock. Otherwise, the exogenous driver is
+        the final demand (FinalDemand, or its start value and growth rate), which is met by new and reused plastics.
         """
 
         logging.info("mfa_system - compute_circular_mfa")
@@ -289,149 +527,14 @@ class CircularPlasticsMFASystem(fd.MFASystem):
             logging.info(f"Computing CE for year {t}.")
             t_prev = time_items[i_t - 1] if i_t > 0 else None # previous time step
 
-        ### FINAL DEMAND
+            # Reused and mechanically recycled plastics from the previous time step re-enter the system
+            if t_prev is not None:
+                self._shift_cycles(t, t_prev)
 
-            if t == min(self.dims["t"].items): # i.e. first year of the model
-                # Initial FinalDemand is assumed to be in first reuse cycle (i.e. not yet reused)
-                # F_3_4_NewPlastics
-                if with_start_value_and_growth_rate:
-                    # Total final demand
-                    if "FinalDemand" not in prm:
-                        self.parameters["FinalDemand"] = self.get_new_array(dim_letters=("r","t","s","p","e"))
-                        prm["FinalDemand"][{'t': t}] = prm["start_value"][{'t': t}]
-                else:
-                    #logging.info("Using FinalDemand provided as exogenous parameter.")
-                    pass
-
-                # In the first year, final demand is met entirely with new/recycled plastics, and there are no reused plastics from previous cycles yet.
-                flw["Plastics market => End use stock"][{'t': t, 'x': 0, 'z': 0}] = prm["FinalDemand"][{'t': t}]
-                flw["Reuse => End use stock"][{'t': t}] = 0
-
-            else: # t > min_t
-                # For subsequent years, the inflow to the stock is made of new plastics and reused plastics from previous cycles
-                if with_start_value_and_growth_rate:
-                    # Total final demand 
-                    prm["FinalDemand"][{'t': t}] = prm["FinalDemand"][{'t': t_prev}] * (1 + prm["growth_rate"][{'t': t}])
-                else:
-                    #logging.info("Using FinalDemand provided as exogenous parameter.")
-                    pass
-
-                # Final demand
-                # Reused plastics, z>0
-                # Increment cycle counter for reused plastics
-                # Note: for x>MaxReuseCycles, the ReuseRate is set to 0, so "Waste collection => Reuse" is 0.
-                #for z in range(len(self.dims["z"].items) - 1):
-                for z in np.arange(0,Nz-1):
-                    flw["Reuse => End use stock"][{'t': t, 'z': z+1}] = flw["Waste collection => Reuse"][{'t': t_prev, 'z': z}]
-                flw["Reuse => End use stock"][{'t': t, 'z': 0}] = 0
-
-
-                # Mechanically recycled plastics x>0
-                # Increment cycle counter for mechanically recycled plastics
-                # Note: for x>MaxMechanicalRecyclingCycles, the RecyclingConversionRate is set to 0, so "Recycling => Polymer market" is 0.
-                #for x in range(len(self.dims["x"].items) - 1):
-                for x in np.arange(0,Nx-1):
-                    flw["Recyclate market => Polymer market"][{'t': t, 'x': x+1}] = flw["Recycling => Recyclate market"][{'t': t_prev, 'x': x}]
-                flw["Recyclate market => Polymer market"][{'t': t, 'x': 0}] = 0
-
-                # Final demand
-                # Assumption: final demand and imports have the same rate of recycled content and the same cycle distribution as "Recycling => Polymer market".
-                # Assumption: reused materials replace first use material in the same recycled cycle (i.e. same x).
-                for r in self.dims["r"].items:
-                    for s in self.dims["s"].items:
-                        for p in self.dims["p"].items:
-                            for e in self.dims["e"].items:
-
-                                flw["Plastics market => End use stock"][{'r': r, 't': t, 's': s, 'p': p, 'e': e, 'x': 0, 'z': 0}] = (
-                                    prm["FinalDemand"][{'r': r, 't': t, 's': s, 'p': p}] * (1 - prm["RecyclateShare"][{'r': r, 't': t, 's': s, 'p': p}]) 
-                                    - flw["Reuse => End use stock"][{'r': r, 't': t, 's': s, 'p': p, 'e': e, 'x': 0}].sum_over(('z'))
-                                )
-                                # if flw["Plastics market => End use stock"][{'r': r, 't': t, 's': s, 'p': p, 'e': e, 'x': 0, 'z': 0}].values < 0:
-                                #     flw["Plastics market => End use stock"][{'r': r, 't': t, 's': s, 'p': p, 'e': e, 'x': 0, 'z': 0}] = 0
-
-                                for x in np.arange(1,Nx):
-                                    if flw["Recyclate market => Polymer market"][{'r': r, 't': t, 's': s, 'p': p, 'e': e}].sum_over('x').values != 0:
-                                        ShareCycle = flw["Recyclate market => Polymer market"][{'r': r, 't': t, 's': s, 'p': p, 'e': e, 'x': x}] / flw["Recyclate market => Polymer market"][{'r': r, 't': t, 's': s, 'p': p, 'e': e}].sum_over('x')
-                                        flw["Plastics market => End use stock"][{'r': r, 't': t, 's': s, 'p': p, 'e': e, 'x': x, 'z': 0}] = (
-                                            prm["FinalDemand"][{'r': r, 't': t, 's': s, 'p': p}] 
-                                            * prm["RecyclateShare"][{'r': r, 't': t, 's': s, 'p': p}] 
-                                            * ShareCycle 
-                                            - flw["Reuse => End use stock"][{'r': r, 't': t, 's': s, 'p': p, 'e': e, 'x': x}].sum_over(('z'))
-                                        )
-                                    else:
-                                        flw["Plastics market => End use stock"][{'r': r, 't': t, 's': s, 'p': p, 'e': e, 'x': x, 'z': 0}] = 0
-
-
-###############################################################################################
-            ### UPSTREAM FLOWS TO PRODUCTION (CONVERTER DEMAND) 
-            # Compute flows from final consumption entering the stock upstream up to production (converter demand).
-
-            # F_2_3_NewPlastics
-            # Note: "Plastics market => End use stock" is indexed with "z" but only has z=0 for new plastics, so we eliminate this dimension here
-            flw["Plastics manufacturing => Plastics market"].values = np.einsum('rtspexz,rRtsp->Rtspex',
-                                                                            flw["Plastics market => End use stock"].values,
-                                                                            prm["MarketShare"].values)
-
-            ### PLASTICS MANUFACTURING
-            #logging.info("mfa_system - PLASTICS MANUFACTURING")
-
-            # Absolute import and export of new plastics provided exogenously, as in the non-circular final-demand-driven model.
-            # Note: not implementing rate of import and export as in production_driven.
-            # Summing over the trade partner (other_region) gives TOTAL imports to and exports from each region.
-            flw["sysenv => Plastics manufacturing"][{'t': t}] = prm["ImportNew"][{'t': t}] # F_0_2_ImportNew
-            flw["Plastics manufacturing => sysenv"][{'t': t}] = prm["ExportNew"][{'t': t}] # F_2_0_ExportNew
-            aux["NetImport"][{'t': t}] = flw["sysenv => Plastics manufacturing"][{'t': t}] - flw["Plastics manufacturing => sysenv"][{'t': t}]
-
-            # Domestic input to manufacturing = new plastics put on the market - net imports.
-            # Assumption: net imports have the same cycle distribution (x) as the new plastics put on the market.
-            # If no new plastics are put on the market, the net imports are attributed to cycle x=0.
-            new_plastics = flw["Plastics manufacturing => Plastics market"][{'t': t}]
-            new_plastics_total = new_plastics.sum_over('x')
-            net_import = aux["NetImport"][{'t': t}]
-            aux["DomesticInputManufacturing"][{'t': t}] = new_plastics - new_plastics * self._safe_share(net_import, new_plastics_total)
-            unallocated_net_import = np.where(new_plastics_total.values == 0, net_import.values, 0)
-            aux["DomesticInputManufacturing"][{'t': t, 'x': 0}] = aux["DomesticInputManufacturing"][{'t': t, 'x': 0}].values - unallocated_net_import
-
-            ### POLYMER MARKET
-            #logging.info("mfa_system - POLYMER MARKET")
-
-            if t == min(self.dims["t"].items): # i.e. first year of the model
-
-                flw["Polymer market => PRIMARY Plastics manufacturing"][{'t': t, 'x': 0}] = aux["DomesticInputManufacturing"][{'t': t}].sum_over('x') # F_1_2_Primary
-                flw["Polymer market => SECONDARY Plastics manufacturing"][{'t': t}] = 0 # F_1_2_Recyclate
-
-            else: # t > min_t
-
-                # Primary vs. recycled content in the domestic input to manufacturing
-                aux["PrimaryContent"][{'t': t}] = aux["DomesticInputManufacturing"][{'t': t, 'x': 0}]
-                aux["RecycledContent"][{'t': t}] = aux["DomesticInputManufacturing"][{'t': t}].sum_over('x') - aux["PrimaryContent"][{'t': t}]
-
-                # Primary polymers cover the converter demand not required to be met with recycled content
-                flw["Polymer market => PRIMARY Plastics manufacturing"][{'t': t, 'x': 0}] = aux["PrimaryContent"][{'t': t}]
-
-                for r in self.dims["r"].items:
-                    for s in self.dims["s"].items:
-                        for p in self.dims["p"].items:
-                            for e in self.dims["e"].items:
-                                                                
-                                # RatioRecycledToRecyclate > 1
-                                # means recycled content quotas exceed secondary production capacity 
-                                # thus all mechanically recycled plastics are used domestically and the remaining demand for recycled content is imported ("Polymer market => RECYCLATE sysenv" < 0)
-                                
-                                # RatioRecycledToRecyclate < 1
-                                # means recycled content quotas can be met with domestic mechanically recycled plastics, 
-                                # and the excess mechanically recycled plastics are exported ("Polymer market => RECYCLATE sysenv" > 0)
-                                
-                                if flw["Recyclate market => Polymer market"][{'r': r, 't': t, 's': s, 'p': p, 'e': e}].sum_over('x').values != 0:
-                                    RatioRecycledToRecyclate = aux["RecycledContent"][{'r': r, 't': t, 's': s, 'p': p, 'e': e}] / flw["Recyclate market => Polymer market"][{'r': r, 't': t, 's': s, 'p': p, 'e': e}].sum_over('x')
-                                else:
-                                    RatioRecycledToRecyclate = 0
-                                flw["Polymer market => SECONDARY Plastics manufacturing"][{'r': r, 't': t, 's': s, 'p': p, 'e': e}] = flw["Recyclate market => Polymer market"][{'r': r, 't': t, 's': s, 'p': p, 'e': e}] * RatioRecycledToRecyclate
-                                flw["Polymer market => RECYCLATE sysenv"][{'r': r, 't': t, 's': s, 'p': p, 'e': e}] = flw["Recyclate market => Polymer market"][{'r': r, 't': t, 's': s, 'p': p, 'e': e}] * (1 - RatioRecycledToRecyclate)
-
-            # Primary polymers enter the polymer market from outside the system,
-            # while recyclates come from the recyclate market (F_0_1_Domestic).
-            flw["sysenv => Polymer market"][{'t': t}] = flw["Polymer market => PRIMARY Plastics manufacturing"][{'t': t}]
+            if production_driven:
+                self._compute_demand_side_production_driven(t, aux)
+            else:
+                self._compute_demand_side_final_demand_driven(t, t_prev, aux, with_start_value_and_growth_rate)
 
 ###############################################################################################
 
