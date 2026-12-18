@@ -23,6 +23,17 @@ class CircularPlasticsMFASystem(fd.MFASystem):
         # self.compute_outflows()
 
 
+    @staticmethod
+    def _safe_share(numerator: fd.FlodymArray, denominator: fd.FlodymArray) -> fd.FlodymArray:
+        """
+        Divide two FlodymArrays (result over the union of their dimensions), returning 0 where the denominator is 0.
+        """
+        dims_out = numerator.dims.union_with(denominator.dims)
+        num = numerator.cast_values_to(dims_out)
+        den = denominator.cast_values_to(dims_out)
+        values = np.divide(num, den, out=np.zeros_like(num, dtype=float), where=(den != 0))
+        return fd.FlodymArray(dims=dims_out, values=values)
+
     def _prepare_interpolate(self, array): 
         try:
             xp=np.nonzero(array)[0].tolist()
@@ -210,11 +221,12 @@ class CircularPlasticsMFASystem(fd.MFASystem):
             # Stock
             "StockInflow": self.get_new_array(dim_letters=("r", "t", "s", "p", "e", "x", "z")),
             # EOL plastics
+            "DeprivedEOL": self.get_new_array(dim_letters=("t", "r", "s", "p", "e", "x", "z")),
             "CollectedWaste": self.get_new_array(dim_letters=("r", "t", "s", "p", "e", "x", "z")),
             "UtilisedWaste": self.get_new_array(dim_letters=("r", "t", "s", "p", "e", "x", "z")),
             "SortedWaste": self.get_new_array(dim_letters=("r", "t", "s", "p", "w", "e", "x", "z")),
-            "SortedEOL_agg": self.get_new_array(dim_letters=("r", "t", "s", "p", "e", "x", "z")),
-            "SortedEOL_inclImports": self.get_new_array(dim_letters=("r", "t", "s", "p", "w", "e", "x", "z")),
+            "SortedEOL_agg": self.get_new_array(dim_letters=("r", "t", "s", "p", "e")),
+            "SortedEOL_inclImports": self.get_new_array(dim_letters=("r", "t", "s", "p", "w", "e", "x")),
             # Reuse
             "ReusedPlastics": self.get_new_array(dim_letters=("r", "t", "s", "p", "e", "x", "z")),
             # Recycling
@@ -363,41 +375,39 @@ class CircularPlasticsMFASystem(fd.MFASystem):
             ### PLASTICS MANUFACTURING
             #logging.info("mfa_system - PLASTICS MANUFACTURING")
 
-            # Remove absolute import and export provided exogenously.
+            # Absolute import and export of new plastics provided exogenously, as in the non-circular final-demand-driven model.
             # Note: not implementing rate of import and export as in production_driven.
-            # Imports: absolute
-            # flw["sysenv => Plastics manufacturing"][...] = prm["ImportNew"] # F_0_2_ImportNew
-            # # Exports: absolute
-            # flw["Plastics manufacturing => sysenv"][...] = prm["ExportNew"] # F_2_0_ExportNew
+            # Summing over the trade partner (other_region) gives TOTAL imports to and exports from each region.
+            flw["sysenv => Plastics manufacturing"][{'t': t}] = prm["ImportNew"][{'t': t}] # F_0_2_ImportNew
+            flw["Plastics manufacturing => sysenv"][{'t': t}] = prm["ExportNew"][{'t': t}] # F_2_0_ExportNew
+            aux["NetImport"][{'t': t}] = flw["sysenv => Plastics manufacturing"][{'t': t}] - flw["Plastics manufacturing => sysenv"][{'t': t}]
 
-            # Sum over all import and export regions to calculate TOTAL imports and exports and NET imports
-            # aux["ImportNew"][...] = flw["sysenv => Plastics manufacturing"].sum_to(("r","t","s","p","e"))
-            # aux["ExportNew"][...] = flw["Plastics manufacturing => sysenv"].sum_to(("r","t","s","p","e"))
-            # aux["NetImport"][...] = aux["ImportNew"] - aux["ExportNew"]
+            # Domestic input to manufacturing = new plastics put on the market - net imports.
+            # Assumption: net imports have the same cycle distribution (x) as the new plastics put on the market.
+            # If no new plastics are put on the market, the net imports are attributed to cycle x=0.
+            new_plastics = flw["Plastics manufacturing => Plastics market"][{'t': t}]
+            new_plastics_total = new_plastics.sum_over('x')
+            net_import = aux["NetImport"][{'t': t}]
+            aux["DomesticInputManufacturing"][{'t': t}] = new_plastics - new_plastics * self._safe_share(net_import, new_plastics_total)
+            unallocated_net_import = np.where(new_plastics_total.values == 0, net_import.values, 0)
+            aux["DomesticInputManufacturing"][{'t': t, 'x': 0}] = aux["DomesticInputManufacturing"][{'t': t, 'x': 0}].values - unallocated_net_import
 
             ### POLYMER MARKET
             #logging.info("mfa_system - POLYMER MARKET")
 
             if t == min(self.dims["t"].items): # i.e. first year of the model
 
-                #flw["Polymer market => PRIMARY Plastics manufacturing"][{'t': t, 'x': 0}] = flw["Plastics manufacturing => Plastics market"][{'t': t}].sum_over('x') + aux["NetImport"][{'t': t}] # F_1_2_Primary
-                flw["Polymer market => PRIMARY Plastics manufacturing"][{'t': t, 'x': 0}] = flw["Plastics manufacturing => Plastics market"][{'t': t}].sum_over('x') # F_1_2_Primary
+                flw["Polymer market => PRIMARY Plastics manufacturing"][{'t': t, 'x': 0}] = aux["DomesticInputManufacturing"][{'t': t}].sum_over('x') # F_1_2_Primary
                 flw["Polymer market => SECONDARY Plastics manufacturing"][{'t': t}] = 0 # F_1_2_Recyclate
 
             else: # t > min_t
 
-                # Primary vs. recycled content in plastics put to market
-                aux["PrimaryContent"][{'t': t}] = flw["Plastics manufacturing => Plastics market"][{'t': t, 'x': 0}]
-                aux["RecycledContent"][{'t': t}] = flw["Plastics manufacturing => Plastics market"][{'t': t}].sum_over('x') - aux["PrimaryContent"][{'t': t}]
-
-                # # Assumption: net imports have the same recycled content and cycle distribution as domestic plastics.
-                # ShareCycle = {}
-                # for x in np.arange(0,Nx):
-                #     ShareCycle['x'] = flw["Plastics manufacturing => Plastics market"][{'t': t, 'x': x}] / flw["Plastics manufacturing => Plastics market"][{'t': t}].sum_over('x')
+                # Primary vs. recycled content in the domestic input to manufacturing
+                aux["PrimaryContent"][{'t': t}] = aux["DomesticInputManufacturing"][{'t': t, 'x': 0}]
+                aux["RecycledContent"][{'t': t}] = aux["DomesticInputManufacturing"][{'t': t}].sum_over('x') - aux["PrimaryContent"][{'t': t}]
 
                 # Primary polymers cover the converter demand not required to be met with recycled content
                 flw["Polymer market => PRIMARY Plastics manufacturing"][{'t': t, 'x': 0}] = aux["PrimaryContent"][{'t': t}]
-                #flw["Polymer market => PRIMARY Plastics manufacturing"][{'t': t, 'x': 0}] = aux["PrimaryContent"][{'t': t}] - aux["NetImport"][{'t': t}] * (1 - prm["RecyclateShare"][{'t': t}])
 
                 for r in self.dims["r"].items:
                     for s in self.dims["s"].items:
@@ -418,6 +428,10 @@ class CircularPlasticsMFASystem(fd.MFASystem):
                                     RatioRecycledToRecyclate = 0
                                 flw["Polymer market => SECONDARY Plastics manufacturing"][{'r': r, 't': t, 's': s, 'p': p, 'e': e}] = flw["Recyclate market => Polymer market"][{'r': r, 't': t, 's': s, 'p': p, 'e': e}] * RatioRecycledToRecyclate
                                 flw["Polymer market => RECYCLATE sysenv"][{'r': r, 't': t, 's': s, 'p': p, 'e': e}] = flw["Recyclate market => Polymer market"][{'r': r, 't': t, 's': s, 'p': p, 'e': e}] * (1 - RatioRecycledToRecyclate)
+
+            # Primary polymers enter the polymer market from outside the system,
+            # while recyclates come from the recyclate market (F_0_1_Domestic).
+            flw["sysenv => Polymer market"][{'t': t}] = flw["Polymer market => PRIMARY Plastics manufacturing"][{'t': t}]
 
 ###############################################################################################
 
@@ -440,6 +454,12 @@ class CircularPlasticsMFASystem(fd.MFASystem):
 
             #flw["End use stock => Waste collection"].set_values(stk["End use stock"]._outflow_by_cohort)
             flw["End use stock => Waste collection"][...] = stk["End use stock"].outflow
+
+            ### DEPRIVED VOLUMES
+            # DeprivedRate = Share of total generated waste (according to stock dynamics modelling) that is not actually reachable in reality.
+            # The deprived volumes do not reach waste collection and remain in the stock (added to the stock after the time loop).
+            aux["DeprivedEOL"][...] = flw["End use stock => Waste collection"] * prm["DeprivedRate"]
+            flw["End use stock => Waste collection"][...] = flw["End use stock => Waste collection"] - aux["DeprivedEOL"]
             
             ### WASTE COLLECTION & UTILISATION
             #logging.info("mfa_system - WASTE COLLECTION & UTILISATION")
@@ -447,8 +467,8 @@ class CircularPlasticsMFASystem(fd.MFASystem):
             aux["CollectedWaste"][...] = flw["End use stock => Waste collection"] * prm["EoLCollectionRate"]
             aux["UtilisedWaste"][...] = aux["CollectedWaste"] * prm["EoLUtilisationRate"]
 
-            #flw["Waste collection => LITTERING sysenv"][...] = (flw["End use stock => Waste collection"] - aux["CollectedWaste"])
-            #flw["Waste collection => DEFAULT TREATMENT sysenv"][...] = (aux["CollectedWaste"] - aux["UtilisedWaste"])
+            flw["Waste collection => LITTERING sysenv"][...] = (flw["End use stock => Waste collection"] - aux["CollectedWaste"]) # F_5_0_Littering
+            flw["Waste collection => DEFAULT TREATMENT sysenv"][...] = (aux["CollectedWaste"] - aux["UtilisedWaste"]) # F_5_0_DefaultTreatment
 
             flw["Waste collection => Reuse"][{'t': t}] = aux["UtilisedWaste"][{'t': t}] * aux["ReuseRate"][{'t': t}]
             aux["ReusedPlastics"][{'t': t}] = aux["UtilisedWaste"][{'t': t}] * aux["ReuseRate"][{'t': t}] # incl. "c" dimension for subtracting from collected waste
@@ -485,23 +505,29 @@ class CircularPlasticsMFASystem(fd.MFASystem):
             ### SORTED WASTE MARKET
             #logging.info("mfa_system - SORTED WASTE MARKET")
 
-            # # Import of sorted waste as import RATE
-            # # ImportRateSortedWaste gives which waste categories are imported (as a % of total SortedEOL)
-            # # Sum all age-cohorts and waste categories
             dim_letters_wo_waste = ("r","t","s","p","e","x")
             dim_letters_waste = ("r","t","s","p","w","e","x")
 
-            # aux["SortedEOL_agg"] = flw["Waste sorting => Sorted waste market"].sum_to(dim_letters_wo_waste)
-            # flw["sysenv => Sorted waste market"][...] = aux["SortedEOL_agg"] * prm["ImportRateSortedWaste"]
-            # aux["SortedEOL_inclImports"][...] = (flw["Waste sorting => Sorted waste market"].sum_to(dim_letters_waste)
-            #                                         + flw["sysenv => Sorted waste market"].sum_to(dim_letters_waste))
-            # # Export of sorted waste as export RATE
-            # # ExportRateSortedWaste gives which waste categories are exported (as a % of total SortedEOL_inclImports)
-            # flw["Sorted waste market => sysenv"][...] = aux["SortedEOL_inclImports"] * prm["ExportRateSortedWaste"]
+            # Domestic sorted waste by cycle, aggregated over reuse cycles
+            domestic_sorted = flw["Waste sorting => Sorted waste market"].sum_to(dim_letters_waste)
+
+            # Import of sorted waste as import RATE
+            # ImportRateSortedWaste gives which waste categories are imported (as a % of total domestic sorted waste,
+            # summed over all waste categories and cycles)
+            aux["SortedEOL_agg"][...] = flw["Waste sorting => Sorted waste market"] # sum over w, x, z
+            flw["sysenv => Sorted waste market"][...] = aux["SortedEOL_agg"] * prm["ImportRateSortedWaste"] # F_0_7_ImportSorted
+            # Assumption: imported sorted waste has the same mechanical recycling cycle distribution (x) as domestic sorted waste.
+            share_cycle = self._safe_share(domestic_sorted.sum_to(dim_letters_wo_waste), aux["SortedEOL_agg"])
+            imported_sorted = flw["sysenv => Sorted waste market"].sum_to(("r","t","s","p","w","e")) * share_cycle
+            aux["SortedEOL_inclImports"][...] = domestic_sorted + imported_sorted.sum_to(dim_letters_waste)
+
+            # Export of sorted waste as export RATE
+            # ExportRateSortedWaste gives which waste categories are exported (as a % of total SortedEOL_inclImports)
+            flw["Sorted waste market => sysenv"][...] = aux["SortedEOL_inclImports"] * prm["ExportRateSortedWaste"] # F_7_0_ExportSorted (sum over x)
+            export_rate_total = prm["ExportRateSortedWaste"].sum_to(("r","t","s","p","w")) # sum over destination regions
 
             # Net domestic input of sorted waste into recycling
-            # flw["Sorted waste market => Recycling"][...] = aux["SortedEOL_inclImports"] - flw["Sorted waste market => sysenv"].sum_to(dim_letters_waste)
-            flw["Sorted waste market => Recycling"][...] = flw["Waste sorting => Sorted waste market"].sum_over("z")
+            flw["Sorted waste market => Recycling"][...] = aux["SortedEOL_inclImports"] - aux["SortedEOL_inclImports"] * export_rate_total # F_7_8_SortedEOL
 
 ###############################################################################################
 
@@ -518,6 +544,11 @@ class CircularPlasticsMFASystem(fd.MFASystem):
             m_type = "Granulate"
             flw["Recycling => Recyclate market"][...] = flw["Recycling => NON-MECH sysenv"][{'m': m_type}]
             flw["Recycling => NON-MECH sysenv"][{'m': m_type}] = 0 # To respect mass balance, as mech. recycled polymers are sent back to "Polymer market"
+
+        ### DEPRIVED VOLUMES REMAIN IN STOCK
+        # Add the cumulated deprived volumes to the stock, and keep the stock outflow consistent with the flow to waste collection.
+        stk["End use stock"].stock[...] = stk["End use stock"].stock + aux["DeprivedEOL"].cumsum('t')
+        stk["End use stock"].outflow[...] = flw["End use stock => Waste collection"]
 
 
 ###############################################################################################
