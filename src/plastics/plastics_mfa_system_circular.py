@@ -223,8 +223,10 @@ class CircularPlasticsMFASystem(fd.MFASystem):
             "RecycledContent": self.get_new_array(dim_letters=("r", "t", "s", "p", "e")),
     }
 
-        # TMP!!!
-        time_step = 0.25
+        # Time steps are taken from the time dimension (e.g. yearly or sub-annual items such as 2018, 2018.25, ...).
+        # Flows looping back through reuse and recycling re-enter the system one time step later,
+        # i.e. at the next item of the time dimension.
+        time_items = sorted(self.dims["t"].items)
 
         Nr = len(self.dims["r"].items)
         Nt = len(self.dims["t"].items)
@@ -271,8 +273,9 @@ class CircularPlasticsMFASystem(fd.MFASystem):
         ### REUSE & RECYCLING CYCLES
         logging.info("mfa_system - REUSE & RECYCLING CYCLES")
 
-        for t in self.dims["t"].items:
+        for i_t, t in enumerate(time_items):
             logging.info(f"Computing CE for year {t}.")
+            t_prev = time_items[i_t - 1] if i_t > 0 else None # previous time step
 
         ### FINAL DEMAND
 
@@ -296,7 +299,7 @@ class CircularPlasticsMFASystem(fd.MFASystem):
                 # For subsequent years, the inflow to the stock is made of new plastics and reused plastics from previous cycles
                 if with_start_value_and_growth_rate:
                     # Total final demand 
-                    prm["FinalDemand"][{'t': t}] = prm["FinalDemand"][{'t': t - time_step}] * (1 + prm["growth_rate"][{'t': t}])
+                    prm["FinalDemand"][{'t': t}] = prm["FinalDemand"][{'t': t_prev}] * (1 + prm["growth_rate"][{'t': t}])
                 else:
                     #logging.info("Using FinalDemand provided as exogenous parameter.")
                     pass
@@ -307,7 +310,7 @@ class CircularPlasticsMFASystem(fd.MFASystem):
                 # Note: for x>MaxReuseCycles, the ReuseRate is set to 0, so "Waste collection => Reuse" is 0.
                 #for z in range(len(self.dims["z"].items) - 1):
                 for z in np.arange(0,Nz-1):
-                    flw["Reuse => End use stock"][{'t': t, 'z': z+1}] = flw["Waste collection => Reuse"][{'t': t - time_step, 'z': z}]
+                    flw["Reuse => End use stock"][{'t': t, 'z': z+1}] = flw["Waste collection => Reuse"][{'t': t_prev, 'z': z}]
                 flw["Reuse => End use stock"][{'t': t, 'z': 0}] = 0
 
 
@@ -316,7 +319,7 @@ class CircularPlasticsMFASystem(fd.MFASystem):
                 # Note: for x>MaxMechanicalRecyclingCycles, the RecyclingConversionRate is set to 0, so "Recycling => Polymer market" is 0.
                 #for x in range(len(self.dims["x"].items) - 1):
                 for x in np.arange(0,Nx-1):
-                    flw["Recyclate market => Polymer market"][{'t': t, 'x': x+1}] = flw["Recycling => Recyclate market"][{'t': t - time_step, 'x': x}]
+                    flw["Recyclate market => Polymer market"][{'t': t, 'x': x+1}] = flw["Recycling => Recyclate market"][{'t': t_prev, 'x': x}]
                 flw["Recyclate market => Polymer market"][{'t': t, 'x': 0}] = 0
 
                 # Final demand
