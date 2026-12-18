@@ -65,11 +65,13 @@ class PlasticsModel:
             )
             # If a scenario variant is defined in config, some parameters may have variant-specific files, 
             # which will override the default parameter file.
-            variant_parameter_name = os.path.join(
-                self.cfg.input_data_path, "datasets", f"{parameter.name}_{self.cfg.variant}.csv"
-            )
-            if os.path.exists(variant_parameter_name):
-                parameter_files[parameter.name] = variant_parameter_name
+            if self.cfg.variant:
+                variant_parameter_name = os.path.join(
+                    self.cfg.input_data_path, "datasets", f"{parameter.name}_{self.cfg.variant}.csv"
+                )
+                if os.path.exists(variant_parameter_name):
+                    logging.info(f"Using variant-specific file for parameter {parameter.name}: {variant_parameter_name}")
+                    parameter_files[parameter.name] = variant_parameter_name
 
         if not self.cfg.customization.circular:
             logging.info(f"model - Initializing PlasticsMFASystem.from_csv")

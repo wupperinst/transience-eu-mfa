@@ -57,9 +57,12 @@ def run_eumfa(cfg_file: str):
     if not os.listdir(input_path):
         raise ValueError(f"Input data folder is empty: {input_path}")
     model_config["input_data_path"] = input_path
+    # The variant is passed on to the model, which then reads PARAMETER_VARIANT.csv instead of
+    # PARAMETER.csv from the input datasets folder whenever such a variant-specific file exists.
+    variant = model_config.get("variant") or ""
+    model_config["variant"] = variant
     if "output_path" not in model_config:
-        # Derive output path from variant, but don't pass variant to the model config
-        variant = model_config.pop("variant", None)
+        # Results go to output_VARIANT/, or to output/ if no variant is given
         output_name = f"output_{variant}" if variant else "output"
         model_config["output_path"] = (
             f"data/{model_config['scenario']}_{model_config['model_class']}/{output_name}"
