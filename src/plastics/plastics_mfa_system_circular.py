@@ -431,6 +431,68 @@ class CircularPlasticsMFASystem(fd.MFASystem):
                                                                           prm["MarketShare"][{'t': t}].values)
 
 
+    def _init_stock_by_cohort(self):
+        """
+        Prepare the step-by-step (cohort-by-cohort) computation of the End use stock, see _compute_stock_step.
+        """
+        stock = self.stocks["End use stock"]
+        assert list(self.dims["t"].items) == sorted(self.dims["t"].items), "Time dimension items must be sorted."
+
+        # Survival factors sf[t, c, r, s, p] from the lifetime model (lifetime depends on r, s, p only),
+        # broadcast over the remaining stock dimensions (e, x, z).
+        lifetime_model = self.cfg.customization.lifetime_model(dims=self.dims.get_subset(("t", "r", "s", "p")), time_letter="t")
+        lifetime_model.set_prms(mean=self.parameters["Lifetime"])
+        assert stock.dims.letters == ("t", "r", "s", "p", "e", "x", "z"), stock.dims.letters
+        self._sf = lifetime_model.sf[..., np.newaxis, np.newaxis, np.newaxis]
+        # Length of each time step (e.g. 0.25 for quarterly steps): flows are annual rates, stocks are masses.
+        self._interval_lengths = lifetime_model._t.interval_lengths
+        # Deprived rate cast to the stock dimensions
+        self._deprived_rate = self.parameters["DeprivedRate"].cast_to(stock.dims).values
+
+        stock._stock_by_cohort[...] = 0.0
+        stock._outflow_by_cohort[...] = 0.0
+        stock.stock.values[...] = 0.0
+        stock.outflow.values[...] = 0.0
+
+    def _compute_stock_step(self, i_t: int):
+        """
+        Compute the End use stock and its outflow for time step i_t, cohort by cohort.
+
+        Each cohort c (the time step in which it entered the stock) leaves the stock according to the lifetime
+        distribution: the share of the cohort still in stock at the end of the previous time step that leaves in
+        this time step is the conditional probability (sf[t-1,c] - sf[t,c]) / sf[t-1,c]. If sf[t-1,c] = 0, i.e.
+        the cohort has outlived its lifetime, everything left of it leaves.
+        The share DeprivedRate of the outflow is not reachable for waste collection: it stays in the stock, in its
+        own cohort, and is subject to the lifetime distribution again in the next time steps.
+        Without deprived volumes, this gives the same results as flodym's InflowDrivenDSM.
+        """
+        stock = self.stocks["End use stock"]
+        sf = self._sf
+        dt = self._interval_lengths[i_t]
+        deprived_rate = self._deprived_rate[i_t]
+
+        # Mass leaving each cohort in this time step (before deprivation)
+        outflow = np.zeros(stock._stock_by_cohort.shape[1:]) # c, r, s, p, e, x, z
+        stock_prev = stock._stock_by_cohort[i_t - 1, :i_t] if i_t > 0 else None
+        if i_t > 0:
+            sf_prev = sf[i_t - 1, :i_t]
+            sf_now = sf[i_t, :i_t]
+            leaving_share = np.divide(sf_prev - sf_now, sf_prev, out=np.ones(np.broadcast(sf_prev, sf_now).shape), where=(sf_prev > 0))
+            outflow[:i_t] = stock_prev * leaving_share
+        new_cohort = stock.inflow.values[i_t] * dt
+        outflow[i_t] = new_cohort * (1.0 - sf[i_t, i_t])
+
+        # Deprived volumes stay in their cohort
+        outflow_net = outflow * (1.0 - deprived_rate)
+
+        if i_t > 0:
+            stock._stock_by_cohort[i_t, :i_t] = stock_prev - outflow_net[:i_t]
+        stock._stock_by_cohort[i_t, i_t] = new_cohort - outflow_net[i_t]
+        stock._outflow_by_cohort[i_t] = outflow_net / dt
+        stock.stock.values[i_t] = stock._stock_by_cohort[i_t].sum(axis=0)
+        stock.outflow.values[i_t] = outflow_net.sum(axis=0) / dt
+        return (outflow - outflow_net).sum(axis=0) / dt # deprived volumes (annual rate)
+
     def compute_circular_mfa(self, with_start_value_and_growth_rate: bool = False, production_driven: bool = False):
         """
         Compute the circular MFA of plastics, i.e. explicitely accounting for recycling loops and reuse cycles.
@@ -523,6 +585,8 @@ class CircularPlasticsMFASystem(fd.MFASystem):
         ### REUSE & RECYCLING CYCLES
         logging.info("mfa_system - REUSE & RECYCLING CYCLES")
 
+        self._init_stock_by_cohort()
+
         for i_t, t in enumerate(time_items):
             logging.info(f"Computing CE for year {t}.")
             t_prev = time_items[i_t - 1] if i_t > 0 else None # previous time step
@@ -541,28 +605,20 @@ class CircularPlasticsMFASystem(fd.MFASystem):
             ### END USE STOCK
             #logging.info("mfa_system - END USE STOCK")
 
-            aux["StockInflow"][...] = flw["Plastics market => End use stock"][...] + flw["Reuse => End use stock"][...]
-            
-            stk["End use stock"].inflow[...] = aux["StockInflow"]
-            stk["End use stock"].lifetime_model.set_prms(
-                mean=self.parameters["Lifetime"],
-                #std=self.parameters["Lifetime"] * 0.3,
-            )
-            stk["End use stock"].compute()
+            aux["StockInflow"][{'t': t}] = flw["Plastics market => End use stock"][{'t': t}] + flw["Reuse => End use stock"][{'t': t}]
+            stk["End use stock"].inflow[{'t': t}] = aux["StockInflow"][{'t': t}]
+
+            # Stock and outflow for this time step, incl. deprived volumes staying in the stock (see _compute_stock_step)
+            aux["DeprivedEOL"].values[i_t] = self._compute_stock_step(i_t)
 
 ###############################################################################################
 
             ### EOL PLASTICS
             #logging.info("mfa_system - EOL PLASTICS")
 
-            #flw["End use stock => Waste collection"].set_values(stk["End use stock"]._outflow_by_cohort)
-            flw["End use stock => Waste collection"][...] = stk["End use stock"].outflow
-
-            ### DEPRIVED VOLUMES
+            # Stock outflow net of deprived volumes.
             # DeprivedRate = Share of total generated waste (according to stock dynamics modelling) that is not actually reachable in reality.
-            # The deprived volumes do not reach waste collection and remain in the stock (added to the stock after the time loop).
-            aux["DeprivedEOL"][...] = flw["End use stock => Waste collection"] * prm["DeprivedRate"]
-            flw["End use stock => Waste collection"][...] = flw["End use stock => Waste collection"] - aux["DeprivedEOL"]
+            flw["End use stock => Waste collection"][{'t': t}] = stk["End use stock"].outflow[{'t': t}]
             
             ### WASTE COLLECTION & UTILISATION
             #logging.info("mfa_system - WASTE COLLECTION & UTILISATION")
@@ -647,11 +703,6 @@ class CircularPlasticsMFASystem(fd.MFASystem):
             m_type = "Granulate"
             flw["Recycling => Recyclate market"][...] = flw["Recycling => NON-MECH sysenv"][{'m': m_type}]
             flw["Recycling => NON-MECH sysenv"][{'m': m_type}] = 0 # To respect mass balance, as mech. recycled polymers are sent back to "Polymer market"
-
-        ### DEPRIVED VOLUMES REMAIN IN STOCK
-        # Add the cumulated deprived volumes to the stock, and keep the stock outflow consistent with the flow to waste collection.
-        stk["End use stock"].stock[...] = stk["End use stock"].stock + aux["DeprivedEOL"].cumsum('t')
-        stk["End use stock"].outflow[...] = flw["End use stock => Waste collection"]
 
 
 ###############################################################################################
