@@ -86,6 +86,11 @@ input parameters expected by the MFA model for steel.
 Variables
 ========================
 
+The following table presents the flows and the stock calculated by the
+model, with their names in the code. These names are the ones to use
+in the config file to export selected flows (``csv_selected_flows``) or
+stocks (``csv_selected_stocks``).
+
 .. csv-table::
     :header-rows: 1
     :file: tables/variables_steel.csv
