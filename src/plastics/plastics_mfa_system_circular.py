@@ -69,8 +69,9 @@ class CircularPlasticsMFASystem(fd.MFASystem):
 
         # ImportRateNew, ExportRateNew, MarketShare
         # Index: rrtsp
+        # ImportRateNew and ExportRateNew are only loaded in the production-driven model.
 
-        for param in ['MarketShare']:#['ImportRateNew', 'ExportRateNew', 'MarketShare']:
+        for param in [param for param in ['ImportRateNew', 'ExportRateNew', 'MarketShare'] if param in prm]:
             
             logging.info('Interpolating parameter ' + param)
             for r in np.arange(0,Nr):
