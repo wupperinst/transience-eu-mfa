@@ -2,6 +2,8 @@ import flodym as fd
 import numpy as np
 import logging
 
+from .plastics_stock import compute_stock_step_with_deprived, init_stock_by_cohort
+
 
 class CircularPlasticsMFASystem(fd.MFASystem):
 
@@ -449,49 +451,17 @@ class CircularPlasticsMFASystem(fd.MFASystem):
         # Deprived rate cast to the stock dimensions
         self._deprived_rate = self.parameters["DeprivedRate"].cast_to(stock.dims).values
 
-        stock._stock_by_cohort[...] = 0.0
-        stock._outflow_by_cohort[...] = 0.0
-        stock.stock.values[...] = 0.0
-        stock.outflow.values[...] = 0.0
+        init_stock_by_cohort(stock)
 
     def _compute_stock_step(self, i_t: int):
         """
-        Compute the End use stock and its outflow for time step i_t, cohort by cohort.
-
-        Each cohort c (the time step in which it entered the stock) leaves the stock according to the lifetime
-        distribution: the share of the cohort still in stock at the end of the previous time step that leaves in
-        this time step is the conditional probability (sf[t-1,c] - sf[t,c]) / sf[t-1,c]. If sf[t-1,c] = 0, i.e.
-        the cohort has outlived its lifetime, everything left of it leaves.
-        The share DeprivedRate of the outflow is not reachable for waste collection: it stays in the stock, in its
-        own cohort, and is subject to the lifetime distribution again in the next time steps.
-        Without deprived volumes, this gives the same results as flodym's InflowDrivenDSM.
+        Compute the End use stock and its outflow for time step i_t, cohort by cohort, with deprived volumes
+        staying in their own cohort (see compute_stock_step_with_deprived). Returns the deprived volumes (annual rate).
         """
-        stock = self.stocks["End use stock"]
-        sf = self._sf
-        dt = self._interval_lengths[i_t]
-        deprived_rate = self._deprived_rate[i_t]
-
-        # Mass leaving each cohort in this time step (before deprivation)
-        outflow = np.zeros(stock._stock_by_cohort.shape[1:]) # c, r, s, p, e, x, z
-        stock_prev = stock._stock_by_cohort[i_t - 1, :i_t] if i_t > 0 else None
-        if i_t > 0:
-            sf_prev = sf[i_t - 1, :i_t]
-            sf_now = sf[i_t, :i_t]
-            leaving_share = np.divide(sf_prev - sf_now, sf_prev, out=np.ones(np.broadcast(sf_prev, sf_now).shape), where=(sf_prev > 0))
-            outflow[:i_t] = stock_prev * leaving_share
-        new_cohort = stock.inflow.values[i_t] * dt
-        outflow[i_t] = new_cohort * (1.0 - sf[i_t, i_t])
-
-        # Deprived volumes stay in their cohort
-        outflow_net = outflow * (1.0 - deprived_rate)
-
-        if i_t > 0:
-            stock._stock_by_cohort[i_t, :i_t] = stock_prev - outflow_net[:i_t]
-        stock._stock_by_cohort[i_t, i_t] = new_cohort - outflow_net[i_t]
-        stock._outflow_by_cohort[i_t] = outflow_net / dt
-        stock.stock.values[i_t] = stock._stock_by_cohort[i_t].sum(axis=0)
-        stock.outflow.values[i_t] = outflow_net.sum(axis=0) / dt
-        return (outflow - outflow_net).sum(axis=0) / dt # deprived volumes (annual rate)
+        deprived = compute_stock_step_with_deprived(
+            self.stocks["End use stock"], self._sf, self._interval_lengths[i_t], self._deprived_rate[i_t], i_t
+        )
+        return deprived.sum(axis=0)
 
     def compute_circular_mfa(self, with_start_value_and_growth_rate: bool = False, production_driven: bool = False):
         """

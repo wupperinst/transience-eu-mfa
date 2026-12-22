@@ -2,6 +2,8 @@ import flodym as fd
 import numpy as np
 import logging
 
+from .plastics_stock import compute_stock_step_with_deprived, init_stock_by_cohort
+
 
 class PlasticsMFASystem(fd.MFASystem):
 
@@ -357,12 +359,29 @@ class PlasticsMFASystem(fd.MFASystem):
         ### END USE STOCK
         logging.info("mfa_system - END USE STOCK")
 
-        stk["End use stock"].inflow[...] = flw["Plastics market => End use stock"]
-        stk["End use stock"].lifetime_model.set_prms(
+        stock = stk["End use stock"]
+        stock.inflow[...] = flw["Plastics market => End use stock"]
+        stock.lifetime_model.set_prms(
             mean=self.parameters["Lifetime"],
             std=self.parameters["Lifetime"] * 0.3,
         )
-        stk["End use stock"].compute()
+
+        # The stock is computed step by step, cohort by cohort, so that deprived volumes stay in the stock in their
+        # own cohort and are subject to the lifetime distribution again in the next time steps.
+        # DeprivedRate = Share of total generated waste (according to stock dynamics modelling) that is not actually reachable in reality.
+        # Without deprived volumes, this gives the same results as flodym's InflowDrivenDSM.compute().
+        assert stock.dims.letters[0] == "t", stock.dims.letters
+        assert list(self.dims["t"].items) == sorted(self.dims["t"].items), "Time dimension items must be sorted."
+        sf = stock.lifetime_model.sf
+        interval_lengths = stock.lifetime_model._t.interval_lengths
+        deprived_rate = prm["DeprivedRate"].cast_to(stock.dims).values
+
+        init_stock_by_cohort(stock)
+        self._deprived_eol_by_cohort = np.zeros_like(stock._outflow_by_cohort) # t, c, ...
+        for i_t in range(len(self.dims["t"].items)):
+            self._deprived_eol_by_cohort[i_t] = compute_stock_step_with_deprived(
+                stock, sf, interval_lengths[i_t], deprived_rate[i_t], i_t
+            )
 
 
     def compute_outflows(self):
@@ -400,24 +419,12 @@ class PlasticsMFASystem(fd.MFASystem):
         ### EOL PLASTICS
         logging.info("mfa_system - EOL PLASTICS")
 
-        #flw["End use stock => Waste collection"].values = stk["End use stock"]._outflow_by_cohort
+        # Stock outflow by cohort, net of deprived volumes (see compute_stock)
         flw["End use stock => Waste collection"].set_values(stk["End use stock"]._outflow_by_cohort)
 
         ### DEPRIVED VOLUMES
-        logging.info("mfa_system - DEPRIVED VOLUMES")
-
-        # DeprivedRate = Share of total generated waste (according to stock dynamics modelling) that is not actually reachable in reality.
-        aux["DeprivedEOL"][...] = flw["End use stock => Waste collection"] * prm["DeprivedRate"]
-        flw["End use stock => Waste collection"][...] = flw["End use stock => Waste collection"] - aux["DeprivedEOL"]
-        # The deprived volumes are inserted back into the stock
-        logging.debug(f"stk['End use stock']._stock_by_cohort.shape: {stk['End use stock']._stock_by_cohort.shape}")
-        logging.debug(f"aux['DeprivedEOL'].shape: {aux['DeprivedEOL'].shape}")
-        stk["End use stock"].stock[...] = stk["End use stock"].stock + aux["DeprivedEOL"]
-        # The following lines are not syntactically correct in flodym:
-        #stk["End use stock"].stock.set_values(stk["End use stock"].stock.values + aux["DeprivedEOL"])
-        #stk["End use stock"].stock.values[...] = stk["End use stock"].stock.values + aux["DeprivedEOL"]
-        # The following line is how it was done in ODYM
-        #Plastics_MFA_System.StockDict['S_4'].Values = (Plastics_MFA_System.StockDict['S_4'].Values + Deprived_F_4_5)
+        # Deprived volumes stay in the stock, in their own cohort (see compute_stock). Kept here for reference.
+        aux["DeprivedEOL"].set_values(self._deprived_eol_by_cohort)
 
         ### WASTE COLLECTION & UTILISATION
         logging.info("mfa_system - WASTE COLLECTION & UTILISATION")
