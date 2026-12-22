@@ -18,6 +18,7 @@
    :maxdepth: 3
 
    plastics
+   plastics_circular
    steel
    cement
    buildings

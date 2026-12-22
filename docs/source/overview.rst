@@ -107,6 +107,8 @@ the application sectors buildings and vehicles. The data and source code for eac
         * ``*_export.py``: contains the export functions for the sub-module's results
         * ``*_model.py``: contains the sub-module's class wrapping the other files
 
+The plastics sub-module also has a circular mode, which tracks reuse and mechanical recycling cycles
+(``plastics_definition_circular.py`` and ``plastics_mfa_system_circular.py``, see :doc:`plastics_circular`).
 
 The documentation of the sub-modules in the following chapters focuses on the MFA models implemented mainly 
 in the ``*_definition.py`` and ``*_mfa_system.py`` files. Each chapter contains the following sections:
