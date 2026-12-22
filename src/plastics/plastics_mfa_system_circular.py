@@ -1,6 +1,7 @@
 import flodym as fd
 import numpy as np
 import logging
+from flodym.lifetime_models import StandardDeviationLifetimeModel
 
 from .plastics_stock import compute_stock_step_with_deprived, init_stock_by_cohort
 
@@ -443,7 +444,16 @@ class CircularPlasticsMFASystem(fd.MFASystem):
         # Survival factors sf[t, c, r, s, p] from the lifetime model (lifetime depends on r, s, p only),
         # broadcast over the remaining stock dimensions (e, x, z).
         lifetime_model = self.cfg.customization.lifetime_model(dims=self.dims.get_subset(("t", "r", "s", "p")), time_letter="t")
-        lifetime_model.set_prms(mean=self.parameters["Lifetime"])
+        if isinstance(lifetime_model, fd.FixedLifetime):
+            lifetime_model.set_prms(mean=self.parameters["Lifetime"])
+        elif isinstance(lifetime_model, StandardDeviationLifetimeModel):
+            # Normal, folded normal or log-normal lifetime: standard deviation = 30% of the mean, as in the non-circular model
+            lifetime_model.set_prms(mean=self.parameters["Lifetime"], std=self.parameters["Lifetime"] * 0.3)
+        else:
+            raise ValueError(
+                f"Lifetime model '{self.cfg.customization.lifetime_model_name}' is not supported in the circular plastics model. "
+                "Use FixedLifetime, NormalLifetime, FoldedNormalLifetime or LogNormalLifetime."
+            )
         assert stock.dims.letters == ("t", "r", "s", "p", "e", "x", "z"), stock.dims.letters
         self._sf = lifetime_model.sf[..., np.newaxis, np.newaxis, np.newaxis]
         # Length of each time step (e.g. 0.25 for quarterly steps): flows are annual rates, stocks are masses.
