@@ -2,6 +2,13 @@
 Plastics
 ******************************
 
+.. note::
+
+   This page describes the standard plastics sub-module. The plastics
+   sub-module also has a circular mode (``circular: True`` in the config),
+   which tracks reuse and mechanical recycling cycles, see
+   :doc:`plastics_circular`.
+
 Design
 ========================
 
@@ -60,6 +67,72 @@ framework. Some general-level explanation are in order:
    Full diagram for the plastics sub-module
 
 
+Configuration
+========================
+
+The following items of the config file are relevant for the standard
+plastics sub-module.
+
+``customization: circular``
+    ``False`` (the default) selects the standard plastics sub-module
+    described on this page. ``True`` selects the circular mode, see
+    :doc:`plastics_circular`.
+
+``customization: model_driven``
+    Selects the exogenous driver of the model:
+
+    *   ``production`` (the default): the parameter ``DomesticDemand``
+        gives the demand of the domestic processing industries for
+        polymers. The flows are calculated downstream from the polymer
+        market. This is the approach presented in `Processes`_.
+
+    *   ``final_demand``: the parameter ``FinalDemand`` gives the new
+        plastics entering the end use stock. The flows upstream of the
+        stock (plastics market, plastics manufacturing, polymer market) are
+        calculated backwards. In this mode, the imports and exports of new
+        plastics are only given as absolute values (ImportNew, ExportNew):
+        the rates ImportRateNew and ExportRateNew are not used.
+
+    *   ``final_demand_with_start_value_and_growth_rate``: as
+        ``final_demand``, but the final demand is built during the run
+        from its value in the first year (parameter ``start_value``) and
+        its growth rate per year (parameter ``growth_rate``):
+
+        .. code-block:: text
+
+            FinalDemand[t_start] = start_value[t_start]
+            FinalDemand[t]       = FinalDemand[t-1] * (1 + growth_rate[t])
+
+``customization: lifetime_model_name``
+    The lifetime model of the end use stock: ``'NormalLifetime'``,
+    ``'FoldedNormalLifetime'`` or ``'LogNormalLifetime'``. The standard
+    deviation is 30% of the mean lifetime (see process 4).
+    ``'FixedLifetime'`` and ``'WeibullLifetime'`` are not supported.
+
+``customization: end_use_sectors``
+    Selects the file ``end_use_sectors_<end_use_sectors>.csv`` defining
+    the sectors (s), e.g. ``MainSectors``. The default is ``all``.
+
+``customization: waste_not_for_recycling``
+    List of the waste categories (w) that are not recycled (see process 6),
+    e.g. ``['Landfill', 'Incineration']``. If empty, all waste categories
+    go to recycling.
+
+``variant``
+    Optional. For each parameter, the file ``<Parameter>_<variant>.csv``
+    is used if it exists in ``input/datasets``, otherwise
+    ``<Parameter>.csv``. For example, with ``variant: 'R3'`` the model reads
+    ``FinalDemand_R3.csv`` and ``Lifetime.csv``. Results are saved in
+    ``data/<scenario>_plastics/output_<variant>`` (or ``output`` if no
+    variant is given), unless ``output_path`` is set in the config.
+
+Time steps
+    The time steps are the items of ``time_in_years.csv``. Flows are
+    annual rates (e.g. tonnes per year) and the stock is a mass (e.g.
+    tonnes). The file ``age_cohorts.csv`` must contain the same items as
+    ``time_in_years.csv``.
+
+
 Indices
 ========================
 
@@ -82,6 +155,11 @@ input parameters expected by the MFA model for plastics.
 
 Variables
 ========================
+
+The following table presents the flows and the stock calculated by the
+model, with their names in the code. These names are the ones to use
+in the config file to export selected flows (``csv_selected_flows``) or
+stocks (``csv_selected_stocks``).
 
 .. csv-table::
     :header-rows: 1
@@ -141,9 +219,11 @@ with granulates of secondary material from mechanical recycling.
 Algebraic formulation
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-F_1\_2_Recyclate = P1_DomesticDemand \* P1_RecyclateShare
+.. code-block:: text
 
-F_1\_2_Primary = P1_DomesticDemand -- F_1\_2_Recyclate
+    F_1_2_Recyclate = P1_DomesticDemand * P1_RecyclateShare
+
+    F_1_2_Primary = P1_DomesticDemand - F_1_2_Recyclate
 
 Process (2) "Plastics manufacturing"
 ---------------------------------------
@@ -183,32 +263,22 @@ flows *Primary polymers* (F_1\_2_Primary), *Recyclates*
 Algebraic formulation
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-*\# Internal variable for input flow to process 2*
+.. code-block:: text
 
-InputManufacturing_1\_2 = F_1\_2_Primary + F_1\_2_Recyclate
+    # Internal variable for input flow to process 2
+    InputManufacturing_1_2 = F_1_2_Primary + F_1_2_Recyclate
 
-*\# Import and export*
+    # Import and export
+    F_0_2_ImportNew = P2_Plastics_ImportNew + (InputManufacturing_1_2 * P2_ImportRateNew)
+    F_2_0_ExportNew = P2_Plastics_ExportNew + (InputManufacturing_1_2 * P2_ExportRateNew)
 
-F_0\_2_ImportNew = P2_Plastics_ImportNew +
+    # Sum over all import and export regions to calculate net imports, saved in internal variable
+    ImportNew_0_2 = sum[ F_0_2_ImportNew[rr,r] for rr in regions ]
+    ExportNew_2_0 = sum[ F_2_0_ExportNew[r,rr] for rr in regions ]
+    NetImportNew_0_2 = ImportNew_0_2 - ExportNew_2_0
 
-(InputManufacturing_1\_2 \* P2_ImportRateNew)
-
-F_2\_0_ExportNew = P2_Plastics_ExportNew + (InputManufacturing_1\_2 \*
-P2_ExportRateNew)
-
-*\# Sum over all import and export regions to calculate net imports,
-saved in internal variable*
-
-ImportNew_0\_2 = sum\[ F_0\_2_ImportNew\[rr,r\] for rr in regions \]
-
-ExportNew_2\_0 = sum\[ F_2\_0_ExportNew\[r,rr\] for rr in regions \]
-
-NetImportNew_0\_2 = ImportNew_0\_2 -- ExportNew_2\_0
-
-*\# Mass balance equation*
-
-F_2\_3_NewPlastics = F_1\_2_Primary + F_1\_2_Recyclate +
-NetImportNew_0\_2
+    # Mass balance equation
+    F_2_3_NewPlastics = F_1_2_Primary + F_1_2_Recyclate + NetImportNew_0_2
 
 Process (3) "Plastics market"
 --------------------------------
@@ -241,7 +311,9 @@ according to their market shares.
 Algebraic formulation
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-F_3\_4_NewPlastics = F_2\_3_NewPlastics \* P3_MarketShare
+.. code-block:: text
+
+    F_3_4_NewPlastics = F_2_3_NewPlastics * P3_MarketShare
 
 Process (4) "End use sectors"
 -------------------------------
@@ -251,29 +323,73 @@ Short description
 
 Plastic containing products of each considered age cohort reside in the
 stocks associated with end use sectors until they leave the stock, that
-is until they reach the end of their technical lifetime or are exported
-as used goods. New products enter the stock every year, while
-end-of-life products leave it as waste. Some used goods (from an older
-age-cohorts) can be imported and exported too, that is enter or leave
-the stock, in the latter case not as waste. The calculations involved in
-this process are quite convoluted and entail many more steps than for
-other processes. The algebraic formulation below attempts to provide an
-overview of those steps.
+is until they reach the end of their technical lifetime. New products
+enter the stock every year, while end-of-life products leave it as waste.
+The stock is tracked by age cohort (c): the cohort of a product is the
+year in which it entered the stock.
+
+The stock is computed year by year, cohort by cohort: each year, each
+cohort loses the share given by the lifetime distribution for its age.
+A share of the outflow (the *deprived volumes*) is not reachable for
+waste collection, e.g. products stored in a basement or a drawer.
+Deprived volumes stay in the stock, in their own age cohort, and go
+through the lifetime distribution again in the next years. They delay
+end-of-life flows but are not lost.
+
+The model also defines flows for the import and export of used goods
+(F_0_4_ImportUsed and F_4_0_ExportUsed), and loads the corresponding
+parameters, but these flows are not computed yet: they are always zero.
 
 Exogenous parameters
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-...
+The parameter *Lifetime* (P4_Lifetime) is the mean lifetime of the
+products in years, by region, use sector and polymer. The lifetime model
+is set in the config file (``lifetime_model_name``) and must have a
+standard deviation: ``NormalLifetime``, ``FoldedNormalLifetime`` or
+``LogNormalLifetime``. The standard deviation is 30% of the mean
+lifetime. ``FixedLifetime`` and ``WeibullLifetime`` are not supported.
+The parameters Lifetime_c (lifetime varying by age cohort) and
+Lifetime_t (lifetime varying by year) are loaded but not used.
+
+The parameter *Deprived rate* (P4_DeprivedRate) is the share of the
+stock outflow that is not reachable for waste collection and stays in
+the stock.
 
 Model variables
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-...
+The inflow to the stock is the variable *New plastics*
+(F_3_4_NewPlastics) of process 3. The *End use stock* (S_4) is the mass
+of plastics in use, also available by age cohort. The flow *EOL
+plastics* (F_4_5_EOLPlastics) is the outflow of the stock by age cohort,
+net of deprived volumes.
 
 Algebraic formulation
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-...
+.. code-block:: text
+
+    # sf[t,c]: survival factor, share of cohort c still in stock in year t (from the lifetime model)
+    # dt[t]: length of time step t in years (1 for yearly time steps)
+
+    # Mass leaving each older cohort c < t, before deprivation
+    LeavingShare[c] = (sf[t-1,c] - sf[t,c]) / sf[t-1,c]      (1 if sf[t-1,c] = 0)
+    Outflow[c] = S_4_by_cohort[t-1, c] * LeavingShare[c]
+    # Mass leaving the new cohort c = t in its first year
+    Outflow[t] = F_3_4_NewPlastics[t] * dt[t] * (1 - sf[t,t])
+
+    # Deprived volumes stay in the stock
+    OutflowNet[c] = Outflow[c] * (1 - P4_DeprivedRate)
+    S_4_by_cohort[t, c] = S_4_by_cohort[t-1, c] - OutflowNet[c]      for c < t
+    S_4_by_cohort[t, t] = F_3_4_NewPlastics[t] * dt[t] - OutflowNet[t]
+    S_4[t] = sum[ S_4_by_cohort[t, c] for c in age-cohorts ]
+
+    # EOL plastics by age cohort, as annual rate
+    F_4_5_EOLPlastics[t, c] = OutflowNet[c] / dt[t]
+
+Without deprived volumes, these equations give the same results as the
+inflow-driven stock model of flodym.
 
 Process (5) "Waste collection"
 ----------------------------------
@@ -318,21 +434,18 @@ share of collected waste not sent to further sorting.
 Algebraic formulation
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-*\# "Collection"*
+.. code-block:: text
 
-Collected_F\_4_5 = F_4\_5_EOLPlastics \* P5_EoLCollectionRate
+    # "Collection"
+    Collected_F_4_5 = F_4_5_EOLPlastics * P5_EoLCollectionRate
 
-*\# "Utilisation"*
+    # "Utilisation"
+    Utilised_F_4_5 = Collected_F_4_5 * P5_EoLUtilisationRate
 
-Utilised_F\_4_5 = Collected_F\_4_5 \* P5_EoLUtilisationRate
-
-*\# Mass balance equation*
-
-F_5\_6_RecoveredEOL = Utilised_F\_4_5
-
-F_5\_0_Littering = F_4\_5_EOLPlastics -- Collected_F\_4_5
-
-F_5\_0_DefaultTreatment = Collected_F\_4_5 -- Utilised_F\_4_5
+    # Mass balance equation
+    F_5_6_RecoveredEOL = Utilised_F_4_5
+    F_5_0_Littering = F_4_5_EOLPlastics - Collected_F_4_5
+    F_5_0_DefaultTreatment = Collected_F_4_5 - Utilised_F_4_5
 
 Process (6) "Waste sorting"
 -----------------------------
@@ -373,23 +486,19 @@ mechanically or chemically recycled.
 Algebraic formulation
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-*\# All sorted waste*
+.. code-block:: text
 
-SortedWaste = F_5\_6_RecoveredEOL \* P6_SortingRates
+    # All sorted waste
+    SortedWaste = F_5_6_RecoveredEOL * P6_SortingRates
 
-*\# Splitting sorted waste in "for recycling" and "not for recycling"*
-
-for w in waste categories:
-
-if w in Waste_Types_Not_For Recycling (defined in config):
-
-F_6\_7_SortedEOL\[w\] = 0
-
-F_6\_0_NotForRecycling\[w\] = SortedWaste\[w\]
-
-else:
-
-F_6\_7_SortedEOL\[w\] = SortedWaste\[w\] F_6\_0_NotForRecycling\[w\] = 0
+    # Splitting sorted waste in "for recycling" and "not for recycling"
+    for w in waste categories:
+        if w in Waste_Types_Not_For Recycling (defined in config):
+            F_6_7_SortedEOL[w] = 0
+            F_6_0_NotForRecycling[w] = SortedWaste[w]
+        else:
+            F_6_7_SortedEOL[w] = SortedWaste[w]
+            F_6_0_NotForRecycling[w] = 0
 
 Process (7) "Sorted waste market"
 -------------------------------------
@@ -426,32 +535,23 @@ sorted waste augmented or reduced by the net imports of sorted waste.
 Algebraic formulation
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-*\# Sum up all age-cohorts and waste categories to get total domestic
-sorted waste*
+.. code-block:: text
 
-SortedEOL_agg = sum\[ F_6\_7_SortedEOL\[c,w\]
+    # Sum up all age-cohorts and waste categories to get total domestic sorted waste
+    SortedEOL_agg = sum[ F_6_7_SortedEOL[c,w] for all c in age-cohorts and w in waste types ]
 
-for all c in age-cohorts and w in waste types \]
+    # Import
+    F_0_7_ImportSorted = SortedEOL_agg * P7_ImportRateSortedWaste
 
-*\# Import*
+    # Domestic sorted waste + import
+    SortedEOL_F_7_8 = sum[ F_6_7_SortedEOL[c] for c in age-cohorts ]
+                      + sum[ F_0_7_ImportSorted[rr,r] for rr in regions ]
 
-F_0\_7_ImportSorted = SortedEOL_agg \* P7_ImportRateSortedWaste
+    # Export
+    F_7_0_ExportSorted = SortedEOL_F_7_8 * P7_ExportRateSortedWaste
 
-*\# Domestic sorted waste + import*
-
-SortedEOL_F\_7_8 = sum\[ F_6\_7_SortedEOL\[c\] for c in age-cohorts \] +
-
-sum\[ F_0\_7_ImportSorted\[rr,r\] for r in regions \]
-
-*\# Export*
-
-F_7\_0_ExportSorted = SortedEOL_F\_7_8 \* P7_ExportRateSortedWaste
-
-*\# Net domestic flow of sorted waste*
-
-F_7\_8_SortedEOL = SortedEOL_F\_7_8 --
-
-sum\[ F_7\_0_ExportSorted\[r,rr\] for rr in regions \]
+    # Net domestic flow of sorted waste
+    F_7_8_SortedEOL = SortedEOL_F_7_8 - sum[ F_7_0_ExportSorted[r,rr] for rr in regions ]
 
 Process (8) "Recycling"
 ------------------------
@@ -487,21 +587,124 @@ not be used elsewhere.
 Algebraic formulation
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-*\# Recycled flow*
+.. code-block:: text
 
-F_8\_0_ProcessedEOL= F_7\_8_SortedEOL \* P8_RecyclingConversionRate
+    # Recycled flow
+    F_8_0_ProcessedEOL = F_7_8_SortedEOL * P8_RecyclingConversionRate
 
-*\# Aggregate sorted waste over all sectors and waste types*
+    # Aggregate sorted waste over all sectors and waste types
+    Sorted_F_7_8 = sum[ F_7_8_SortedEOL[s,w] for s in sectors and w in waste types ]
 
-Sorted_F\_7_8 = sum\[ F_7\_8_SortedEOL\[s,w\]
+    # Aggregate recycled plastics over all secondary materials
+    Recycled_F_8_0 = sum[ F_8_0_ProcessedEOL[m] for m in secondary materials ]
 
-for s in sectors and w in waste types \]
+    # Losses from mass balance
+    F_8_0_Losses = Sorted_F_7_8 - Recycled_F_8_0
 
-*\# Aggregate recycled plastics over all secondary materials*
 
-Recycled_F\_8_0 = sum\[ F_8\_0_Processed\[m\] for m in secondary
-materials \]
+Outputs and export
+========================
 
-*\# Losses from mass balance*
+The export of results is set in the config file:
 
-F_8\_0_Losses = Sorted_F\_7_8 -- Recycled_F\_8_0
+*   ``do_export: csv: True`` exports all flows and stocks.
+
+*   ``selected_export: selected_flows: True`` exports only the flows listed
+    in ``csv_selected_flows``, with the names given in `Variables`_,
+    summed over the age cohorts. For example:
+
+    .. code-block:: yaml
+
+        csv_selected_flows:
+          - 'sysenv => Polymer market'
+          - 'Polymer market => PRIMARY Plastics manufacturing'
+          - 'Polymer market => SECONDARY Plastics manufacturing'
+          - 'Plastics manufacturing => Plastics market'
+          - 'Plastics market => End use stock'
+          - 'Waste collection => Waste sorting'
+          - 'Waste sorting => Sorted waste market'
+          - 'Recycling => RECYCLATE sysenv'
+          - 'Recycling => LOSSES sysenv'
+
+*   ``selected_export: slice_stocks: True`` exports the stocks listed in
+    ``csv_selected_stocks`` (``'End use stock'``) for the time steps listed
+    in ``csv_slice_stocks``, both in total and by age cohort. The stock by
+    age cohort includes the deprived volumes.
+
+*   ``do_export: params: True`` exports all parameters after interpolation.
+
+The results are written to the folder given by ``output_path`` (see
+`Configuration`_): flows in ``export/flows/``, stocks in
+``export/stocks/`` and parameters in ``parameters/``.
+
+
+Requirements, assumptions and known behaviour
+===============================================
+
+Requirements on the input data and config
+--------------------------------------------
+
+*   **Lifetime model**: ``lifetime_model_name`` must be
+    ``'NormalLifetime'``, ``'FoldedNormalLifetime'`` or
+    ``'LogNormalLifetime'``. The model always passes a standard deviation
+    (30% of the mean lifetime) to the lifetime model, so
+    ``'FixedLifetime'``, which takes no standard deviation, stops the model
+    with an error. ``'WeibullLifetime'``, which needs a shape and a scale
+    parameter, is not supported either (yet).
+
+*   **Lifetime for every region, sector and polymer**: a combination of
+    region, sector and polymer with no value in ``Lifetime.csv`` has a
+    lifetime of zero. Its stock and all the flows downstream of the stock
+    are then NaN.
+
+*   **Waste categories**: the items of ``waste_not_for_recycling`` must be
+    items of ``waste_categories.csv``, otherwise the model stops with an
+    error.
+
+*   **Sorting rates**: for each region, year, sector and polymer, the
+    sorting rates (SortingRate) should sum to 1 over the waste categories.
+    Otherwise, part of the utilised waste is not sorted into any category
+    and leaves the system without being reported in any flow.
+
+*   **Time and age cohorts**: ``age_cohorts.csv`` must contain the same
+    items as ``time_in_years.csv``, in increasing order.
+
+*   **Start value and growth rate**
+    (``final_demand_with_start_value_and_growth_rate``): ``start_value``
+    must have non-zero values in a single year, the same for all regions,
+    sectors and polymers. The time steps must be whole years, one year
+    apart.
+
+Assumptions
+--------------
+
+*   **Interpolation**: the parameters ImportRateNew,
+    ExportRateNew, MarketShare, RecyclateShare, EoLCollectionRate,
+    EoLUtilisationRate, DeprivedRate, SortingRate, ImportRateSortedWaste,
+    ExportRateSortedWaste and RecyclingConversionRate are interpolated
+    linearly over time, between the first and last years with a non-zero
+    value. Zeros in between are overwritten by the interpolation. Values
+    before the first and after the last non-zero year are not
+    extrapolated and stay zero. DomesticDemand, FinalDemand, ImportNew,
+    ExportNew and Lifetime are not interpolated and must be provided for
+    every year.
+
+*   **Trade of new plastics**: in the production-driven mode, imports and
+    exports of new plastics are the sum of absolute values (ImportNew,
+    ExportNew) and of rates applied to the domestic input to manufacturing
+    (ImportRateNew, ExportRateNew). Either part can be zero. In the
+    final-demand-driven modes, only the absolute values are used.
+
+*   **Deprived volumes**: deprived volumes stay in the stock, in their own
+    age cohort, and go through the lifetime distribution again in the next
+    time steps (see process 4). They delay end-of-life flows but are not
+    lost.
+
+Known behaviour
+------------------
+
+*   **Negative flows in the final-demand-driven modes**: the domestic input
+    to manufacturing is calculated as the new plastics leaving
+    manufacturing minus the net imports. If the net imports (ImportNew
+    minus ExportNew) exceed the final demand, the domestic demand for
+    polymers becomes negative.
